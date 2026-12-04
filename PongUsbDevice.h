@@ -43,7 +43,13 @@ static uint64_t physical;
 static unsigned eventOffset,stage,statusDep,controlBytes,controlDep,packet=64;
 static bool failed,configured,dtr,txActive,rxActive,logReady;
 static bool cableConnected;
-static bool muxEnabled,muxRxActive,muxTxActive,muxZlp;
+#ifdef THOR_USB_CDC
+static constexpr bool muxEnabled=false;
+static uint64_t thorLogCursor, thorLogNext;
+#else
+static bool muxEnabled;
+#endif
+static bool muxRxActive,muxTxActive,muxZlp;
 static bool iphoneIdentity;
 static unsigned muxTxBytes;
 static uint64_t bridgeStarted;
@@ -81,6 +87,7 @@ static void disconnect() {
  logReady=false;commandLength=0;commandDiscard=false;
  if(muxEnabled)pong_usb_mux_session(false);
 }
+#ifndef THOR_USB_CDC
 static void input(const unsigned char *data,unsigned size) {
  for(unsigned n=0;n<size;n++) {
   unsigned c=data[n];
@@ -97,6 +104,9 @@ static void input(const unsigned char *data,unsigned size) {
   else if(!commandDiscard)commandLine[commandLength++]=char(c);
  }
 }
+#else
+static void input(const unsigned char *,unsigned) {} // This diagnostic image accepts no host commands.
+#endif
 static unsigned char *bytes(unsigned offset){return (unsigned char *)dma.p+offset;}
 static bool wait(unsigned reg,uint32_t mask,uint32_t value,unsigned ms) {
  for(unsigned i=0;i<ms;i++){if((core.r(reg)&mask)==value)return true;IOSleep(1);}return false;
@@ -148,10 +158,14 @@ static void resetEndpoints() {
 }
 static unsigned stringDescriptor(unsigned index,unsigned char *out) {
  if(!index){out[0]=4;out[1]=3;out[2]=9;out[3]=4;return 4;}
+#ifdef THOR_USB_CDC
+ const char *value=index==1?"UniXNU":index==2||index==4?"Thor XNU console":index==3?"THOR-SM8475":"";
+#else
  char serial[64];const bool native=muxEnabled&&pong_usb_mux_serial(serial,sizeof serial);
  const char *value=index==1?(iphoneIdentity?"Apple Inc.":"UniXNU Pong"):
   index==2?(iphoneIdentity?"iPhone":muxEnabled?"Pong iOS USB + console":"Pong XNU console"):
   index==3?(native?serial:"PONG-SM8475"):index==4?"Pong XNU console":"";
+#endif
  unsigned length=(unsigned)strlen(value);if(length>63)length=63;
  out[0]=uint8_t(2+2*length);out[1]=3;for(unsigned i=0;i<length;i++){out[2+2*i]=uint8_t(value[i]);out[3+2*i]=0;}return out[0];
 }
@@ -223,7 +237,13 @@ static void epEvent(uint32_t event) {
  unsigned ep=(event>>1)&31,kind=(event>>6)&15,status=(event>>12)&15;
  if(ep>=2) {
   if(kind==DWC3_DEPEVT_XFERCOMPLETE) {
-   if(ep==3){txActive=false;logCursor=txEnd;}
+   if(ep==3){txActive=false;
+#ifdef THOR_USB_CDC
+    if(!(status&1) && !(dma.r(TxTrb+12)&DWC3_TRB_CTRL_HWO) && !(dma.r(TxTrb+8)&0xffffff)) thorLogCursor=thorLogNext;
+#else
+    logCursor=txEnd;
+#endif
+   }
    if(ep==2 && rxActive) {
     __asm__ volatile("dsb sy":::"memory");
     unsigned residual=dma.r(RxTrb+8)&0xffffff;
@@ -270,6 +290,15 @@ static void events() {
 static void console() {
  if(!configured || !dtr)return;
  if(!rxActive)rxActive=transfer(2,RxTrb,RxData,packet,DWC3_TRBCTL_NORMAL);
+#ifdef THOR_USB_CDC
+ if(txActive)return;
+ thorLogNext=thorLogCursor;
+ const size_t count=thor_witness_console_copy((char *)bytes(TxData),1023,&thorLogNext);
+ if(!count || count==(size_t)-1 || count>1023)return;
+ unsigned length=(unsigned)count;
+ if(!(length%packet)){--length;--thorLogNext;}
+ txActive=transfer(3,TxTrb,TxData,length,DWC3_TRBCTL_NORMAL);
+#else
  if(txActive || !log.p || log.r(0)!=0x43474244)return;
  constexpr uint32_t capacity=0x200000-12;
  uint32_t start=log.r(4),size=log.r(8);
@@ -282,6 +311,7 @@ static void console() {
  auto source=(volatile uint8_t *)log.p+12;auto target=bytes(TxData);
  for(unsigned i=0;i<length;i++)target[i]=source[(logCursor+i)%capacity];
  txEnd=(logCursor+length)%capacity;txActive=transfer(3,TxTrb,TxData,length,DWC3_TRBCTL_NORMAL);
+#endif
 }
 static void mux() {
  if(!muxEnabled||!configured)return;
@@ -291,6 +321,9 @@ static void mux() {
  unsigned n=pong_usb_mux_transmit(bytes(MuxTxData),4096);
  if(n){muxTxBytes=n;muxTxActive=transfer(7,MuxTxTrb,MuxTxData,n,DWC3_TRBCTL_NORMAL);}
 }
+#ifdef THOR_USB_CDC
+#include "ThorUsbMappedDma.h"
+#endif
 static bool initialize() {
  // Firmware clocks surviving Fastboot do not prove the eUSB2/repeater/NOC
  // fabric or DMA ownership survived. An MMIO load on a gated interconnect
@@ -302,6 +335,10 @@ static bool initialize() {
  }
  // Firmware certifies DMA quiescence independently. Establish the actual
  // Pong board PHY here when the loader did not retain it; no fabricated bit.
+#ifdef THOR_USB_CDC
+ const uint64_t cpuBase=physical;
+ if(!mapThorUsbDma(cpuBase,physical) || !dma.open(cpuBase,DmaBytes,kIOMapWriteCombineCache))return false;
+#endif
  if(!firmwarePhy && !prepareBoardPhy())return false;
  if(firmwarePhy && (!gcc.open(0x100000,0xa0000) || !(gcc.r(0x49004)&0x80000000) ||
     (gcc.r(0x49018)&0x80000001)!=1 || (gcc.r(0x49024)&0x80000001)!=1))return false;
@@ -314,11 +351,13 @@ static bool initialize() {
  core.w(DWC3_DEVTEN,0);core.w(DWC3_DALEPENA,0);
  // DMA RAM needs a Normal non-cacheable mapping for memset/memcpy and
  // unaligned USB payloads. Device-MMIO attributes belong only to registers.
+#ifndef THOR_USB_CDC
  if(!dma.open(physical,DmaBytes,kIOMapWriteCombineCache) || !smmu.open(0x15000000,0x100000))return false;
  if(!pong_smmu_lease_lock())return false;
  auto plan=planUfsSmmu(0,physical,DmaBytes,[](unsigned o){return smmu.r(o);},78,120);
  const char *error=plan.error?plan.error:configureUfsSmmu(plan,0,[](unsigned o){return smmu.r(o);},[](unsigned o,uint32_t v){smmu.w(o,v);});
  pong_smmu_lease_unlock();if(error){IOLog("PongUSB: SID0 lease failed: %s\n",error);return false;}
+#endif
  memset(bytes(0),0,DmaBytes);__asm__ volatile("dsb sy":::"memory");
  core.w(DWC3_DCTL,core.r(DWC3_DCTL)|DWC3_DCTL_CSFTRST);
  if(!wait(DWC3_DCTL,DWC3_DCTL_CSFTRST,0,250))return false;
@@ -327,14 +366,19 @@ static bool initialize() {
  core.w(DWC3_GEVNTADRLO(0),uint32_t(physical));core.w(DWC3_GEVNTADRHI(0),uint32_t(physical>>32));
  core.w(DWC3_GEVNTSIZ(0),4096u|(1u<<31)); // polling backend owns no GIC IRQ
  core.w(DWC3_GEVNTCOUNT(0),0);eventOffset=0;
+#ifndef THOR_USB_CDC
  unsigned enableMux=0;PE_parse_boot_argn("pong_usb_mux",&enableMux,sizeof enableMux);
  unsigned enablePhone=0;PE_parse_boot_argn("pong_usb_iphone",&enablePhone,sizeof enablePhone);
  muxEnabled=enableMux==1&&pong_usb_mux_publish();
  iphoneIdentity=muxEnabled&&enablePhone==1;
  if(muxEnabled){device[4]=0;device[8]=0xac;device[9]=5;device[10]=0xa8;device[11]=0x12;}
+#endif
  bridgeStarted=mach_absolute_time();
  resetEndpoints();if(failed)return false;
- core.w(DWC3_DEVTEN,0xf);log.open(0x85200000,0x200000);
+ core.w(DWC3_DEVTEN,0xf);
+#ifndef THOR_USB_CDC
+ log.open(0x85200000,0x200000);
+#endif
  // Pong uses an external PMIC/Type-C session detector. RUN_STOP without
  // the Qualcomm glue's VBUS override starts the core but never attaches.
  // Wait for a real PMIC cable report in the worker before asserting it.
@@ -343,6 +387,7 @@ static bool initialize() {
 }
 static void cableSession() {
  const int online=pong_battery_usb_online();if(online<0 || bool(online)==cableConnected)return;
+#ifndef THOR_USB_CDC
  if(online&&muxEnabled&&!pong_usb_mux_bridge_ready()) {
   // Host usbmux has a finite VERSION deadline. Do not enumerate a Mux
   // function before its real service bridge can consume that request.
@@ -351,6 +396,7 @@ static void cableSession() {
   muxEnabled=iphoneIdentity=false;device[4]=2;device[8]=device[9]=0xff;device[10]=0x28;device[11]=1;
   resetEndpoints();IOLog("PongUSB: native bridge unavailable after 60s; real CDC console retained\n");
  }
+#endif
  const unsigned hs=(1u<<20)|(1u<<28),ss=1u<<24;
  if(online) {
   // dwc3-qcom.c vbus_override: external session valid from the board's
@@ -382,7 +428,13 @@ static void worker(void *,wait_result_t) {
  }
  IOLog("PongUSB: root transport ready; starting independent USB DMA\n");
  if(initialize()) {
-  while(!failed){cableSession();if(cableConnected){events();console();mux();}IOSleep(configured?2:10);}
+  while(!failed){cableSession();if(cableConnected){events();console();mux();}IOSleep(
+#ifdef THOR_USB_CDC
+     !cableConnected?100:configured&&!dtr?40:10
+#else
+     configured?2:10
+#endif
+    );}
   core.w(DWC3_DCTL,core.r(DWC3_DCTL)&~DWC3_DCTL_RUN_STOP);
   // Retain DMA/lease if retirement is unknown. Never reuse active pages.
   IOLog("PongUSB: controller failed, output stopped; DMA retained\n");

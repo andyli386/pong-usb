@@ -106,7 +106,12 @@ static bool prepareBoardPhy() {
     !repeaterTransfer(true,0x15,0,&id[1])||!repeaterTransfer(true,0x16,0,&id[2])||
     ((!id[0]&&!id[1]&&!id[2])||(id[0]==255&&id[1]==255&&id[2]==255)))
   return phyFail("NXP repeater not responding; reset remains unowned");
+#ifdef THOR_USB_CDC
+ // Thor's device-role NXP override pairs, in the order of its shipping DT.
+ const uint8_t params[][2]={{8,0x62},{7,0x00}};
+#else
  const uint8_t params[][2]={{6,0x40},{7,0x22},{8,0x64}};
+#endif
  for(const auto &param:params) {
   uint8_t got=0;
   if(!repeaterTransfer(false,param[0],param[1])||!repeaterTransfer(true,param[0],0,&got)||got!=param[1])

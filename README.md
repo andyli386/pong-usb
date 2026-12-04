@@ -58,3 +58,7 @@ USB iSerial 仅在连接前接受有效原生 MG UniqueDeviceID；全 f / 全零
 
 `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
 `LICENSE-GPL-2.0-only` 覆盖声明为 GPL-2.0-only 的文件。
+
+### Thor 开发镜像
+
+Thor 的可选 CDC 串口标识为 Thor XNU console / THOR-SM8475。它使用本板设备树的 NXP 参数、PMIC 报告的有线状态和 XNU 的内核控制台缓冲区。传输需要加载器报告 USB 控制器已经停止、独立的 32 KiB 预留区有效，且 DWC3 的 IOKit DMA mapper 能映射这整个区域。任何一步未就绪都会留下诊断并返回。USB 主机打开串口后通过 DTR 接收日志。该模式没有命令处理器。Mac 端采集使用 scripts/capture-pong-usb-console.py --board thor --output FILE。在 Mac 实际读到字节后才能确认真机串口可用。
